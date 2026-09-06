@@ -5,6 +5,7 @@ CLI 指令介面
 """
 
 import typer
+import time
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
@@ -27,6 +28,9 @@ app = typer.Typer(
     add_completion=False
 )
 console = Console()
+
+# 公鑰抓取失敗時，自動重啟的最大次數
+AUTH_MAX_RETRIES = 2
 
 # 全域設定
 SERVERS_ROOT = Path("servers")
@@ -306,7 +310,11 @@ def init(server_name: str):
 @app.command()
 def start(
     server_name: str,
-    attach: bool = typer.Option(False, "--attach", "-a", help="附加到終端，顯示即時日誌")
+    attach: bool = typer.Option(False, "--attach", "-a", help="附加到終端，顯示即時日誌"),
+    no_auth_check: bool = typer.Option(
+        False, "--no-auth-check",
+        help="略過 Mojang 公鑰檢查（預設會檢查，失敗時自動重啟）"
+    )
 ):
     """啟動伺服器（自動配置 RCON 和隧道）
     
@@ -347,7 +355,47 @@ def start(
         console.print(f"[bold cyan]🚀 啟動伺服器: {config.meta.display_name}[/bold cyan]")
         console.print()
     
-    if launcher.start(attach=attach):
+    started = launcher.start(attach=attach)
+
+    # ---- Mojang 公鑰守衛 ----
+    # 伺服器啟動時會向 api.minecraftservices.com 取一次公鑰，這個請求是
+    # 機率性失敗的（實測與載入輕重、GC 停頓、連線預熱都無關）。一旦失敗，
+    # authlib **不會重試**，該台伺服器的驗證整場失效，所有玩家都會看到
+    # 「Authentication servers are down」，只能重開。
+    # 因此這裡不預測、只驗證：偵測到失敗就自動重啟。
+    if started and not attach and not no_auth_check:
+        for attempt in range(1, AUTH_MAX_RETRIES + 1):
+            console.print()
+            console.print("[dim]等待載入完成，檢查 Mojang 公鑰抓取狀態...[/dim]")
+            result = launcher.verify_auth_key()
+
+            if result is True:
+                console.print("[green]✓ Mojang 公鑰正常，玩家可以登入[/green]")
+                break
+            if result is None:
+                console.print("[yellow]⚠️  載入逾時或進程已結束，無法判斷公鑰狀態（略過檢查）[/yellow]")
+                break
+
+            console.print(
+                f"[yellow]⚠️  Mojang 公鑰抓取失敗（第 {attempt}/{AUTH_MAX_RETRIES} 次）[/yellow]"
+            )
+            console.print(
+                "[yellow]   此狀態下所有玩家都會被「Authentication servers are down」擋下，"
+                "正在自動重啟...[/yellow]"
+            )
+            launcher.stop()
+            time.sleep(5)
+            started = launcher.start(attach=False)
+            if not started:
+                console.print("[red]✗ 重啟失敗[/red]")
+                break
+        else:
+            console.print(
+                f"[red]✗ 重啟 {AUTH_MAX_RETRIES} 次後公鑰仍抓取失敗，"
+                "玩家將無法登入，請檢查對外網路[/red]"
+            )
+
+    if started:
         if not attach:
             console.print()
             console.print(Panel(

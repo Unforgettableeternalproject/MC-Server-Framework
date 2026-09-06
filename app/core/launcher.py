@@ -7,6 +7,7 @@
 from pathlib import Path
 from typing import Optional, List
 import subprocess
+import time
 from datetime import datetime
 import json
 
@@ -148,6 +149,164 @@ class ServerLauncher:
         
         return command
     
+    # 掛鉤指令的逾時上限（秒）。掛鉤是輔助性質，不該讓伺服器無限期等下去。
+    HOOK_TIMEOUT = 60
+
+    # 公鑰守衛：等待載入完成的上限與輪詢間隔（秒）
+    AUTH_VERIFY_TIMEOUT = 240
+    AUTH_VERIFY_INTERVAL = 5
+
+    # authlib 抓取 Mojang 公鑰失敗時，會在日誌留下這行
+    AUTH_KEY_FAILURE_MARKER = 'Failed to request yggdrasil public key'
+
+    def _run_hooks(self, hooks: List[str], phase: str) -> None:
+        """
+        執行啟動前／後的掛鉤指令
+
+        每個掛鉤是一行 shell 指令，在伺服器根目錄下執行。
+
+        掛鉤失敗（非零結束碼、逾時、例外）一律只印警告，**不會中斷啟動**——
+        它們是輔助性質，不該因為一個掛鉤出錯就讓整台伺服器起不來。
+
+        Args:
+            hooks: 指令清單
+            phase: 階段名稱，用於訊息顯示（「啟動前」／「啟動後」）
+        """
+        # 過濾空字串，避免設定檔裡的空行觸發一次空指令
+        commands = [h for h in (hooks or []) if h and h.strip()]
+        if not commands:
+            return
+
+        print()
+        print('=' * 60)
+        print('執行{}掛鉤 ({} 個)'.format(phase, len(commands)))
+        print('=' * 60)
+
+        for index, hook in enumerate(commands, 1):
+            print('[{}/{}] {}'.format(index, len(commands), hook))
+            try:
+                result = subprocess.run(
+                    hook,
+                    shell=True,
+                    cwd=str(self.paths.get_server_root()),
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=self.HOOK_TIMEOUT
+                )
+                output = (result.stdout or '').strip()
+                if output:
+                    # 只印前幾行，避免掛鉤輸出洗版
+                    for line in output.splitlines()[:5]:
+                        print('    {}'.format(line))
+                if result.returncode == 0:
+                    print('  ✓ 完成')
+                else:
+                    print('  ⚠️  結束碼 {}（不影響啟動）'.format(result.returncode))
+                    error = (result.stderr or '').strip()
+                    if error:
+                        print('    {}'.format(error.splitlines()[0]))
+            except subprocess.TimeoutExpired:
+                print('  ⚠️  超過 {} 秒未結束，已放棄（不影響啟動）'.format(self.HOOK_TIMEOUT))
+            except Exception as e:
+                print('  ⚠️  執行失敗: {}（不影響啟動）'.format(e))
+
+        print('=' * 60)
+        print()
+
+    def _snapshot_log_offsets(self) -> None:
+        """
+        記錄啟動前各日誌檔的大小
+
+        公鑰守衛只能判讀「本次啟動之後」寫入的內容。啟動初期 latest.log
+        可能還是上一輪的檔案，若上一輪失敗過，直接整檔搜尋會讀到舊的失敗
+        標記，導致無限重啟。
+        """
+        self._log_offsets = {}
+        for path in self._auth_log_paths():
+            try:
+                self._log_offsets[path] = path.stat().st_size
+            except Exception:
+                self._log_offsets[path] = 0
+
+    def _auth_log_paths(self) -> List:
+        """公鑰守衛會檢查的日誌檔"""
+        logs_dir = self.paths.get_server_root() / 'logs'
+        return [logs_dir / 'latest.log', logs_dir / 'debug.log']
+
+    def _read_log_since_start(self, path, limit: int = 2000000) -> str:
+        """
+        讀取本次啟動之後新增的日誌內容
+
+        若檔案比啟動前更小，代表 log4j 已經輪替過（Forge 每次啟動都會把
+        舊的 latest.log 壓成 .log.gz 再開新檔），此時整檔都是新的。
+        """
+        try:
+            size = path.stat().st_size
+        except Exception:
+            return ''
+
+        offset = getattr(self, '_log_offsets', {}).get(path, 0)
+        if size < offset:
+            # 已輪替，整檔都是本輪的內容
+            offset = 0
+        if size <= offset:
+            return ''
+
+        # 上限保護：只取最後一段，避免把數 MB 的 debug.log 整個讀進記憶體
+        start = max(offset, size - limit)
+        try:
+            with open(path, 'rb') as f:
+                f.seek(start)
+                return f.read().decode('utf-8', errors='replace')
+        except Exception:
+            return ''
+
+    def verify_auth_key(self, timeout: Optional[int] = None) -> Optional[bool]:
+        """
+        等待伺服器載入完成，確認 Mojang 公鑰是否成功抓取
+
+        伺服器啟動時會向 api.minecraftservices.com/publickeys 取一次公鑰。
+        這個請求若逾時，authlib 會拋 AuthenticationUnavailableException，
+        而且 **authlib 不會重試**——之後每個玩家登入都會被
+        「Authentication servers are down」擋下，直到伺服器重開。
+
+        實測這個請求是機率性失敗（與載入輕重、GC 停頓、連線預熱都無關），
+        所以這裡不預測、只驗證：載入完成後檢查日誌有沒有留下失敗痕跡。
+
+        Returns:
+            True  = 公鑰正常
+            False = 確定抓取失敗，需要重啟
+            None  = 逾時仍無法判斷（從寬處理，不觸發重啟）
+        """
+        timeout = timeout or self.AUTH_VERIFY_TIMEOUT
+
+        waited = 0
+        while waited < timeout:
+            # 進程若已死，沒有繼續等的意義
+            if not self.is_running():
+                return None
+
+            loaded = False
+            for log_path in self._auth_log_paths():
+                if not log_path.exists():
+                    continue
+                content = self._read_log_since_start(log_path)
+                if self.AUTH_KEY_FAILURE_MARKER in content:
+                    return False
+                if 'Done (' in content:
+                    loaded = True
+
+            # 載入完成且所有日誌都沒有失敗痕跡 → 這一輪是好的
+            if loaded:
+                return True
+
+            time.sleep(self.AUTH_VERIFY_INTERVAL)
+            waited += self.AUTH_VERIFY_INTERVAL
+
+        return None
+
     def start(self, attach: bool = False) -> bool:
         """
         啟動伺服器
@@ -173,6 +332,12 @@ class ServerLauncher:
         
         # 確保目錄存在
         self.paths.ensure_directories()
+        
+        # 記錄日誌現有大小，供公鑰守衛只判讀本輪內容
+        self._snapshot_log_offsets()
+        
+        # 啟動前掛鉤
+        self._run_hooks(self.config.launch.prelaunch_hooks, "啟動前")
         
         # 建立指令
         command = self.build_command()
@@ -314,6 +479,9 @@ class ServerLauncher:
         # 更新狀態
         self.status.pid = pid
         self.status.update_state(ServerState.STARTING)
+
+        # 啟動後掛鉤
+        self._run_hooks(self.config.launch.postlaunch_hooks, "啟動後")
 
         # 啟動備份排程（如果設定為 scheduled）
         self._start_backup_scheduler()
