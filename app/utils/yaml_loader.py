@@ -8,7 +8,8 @@ from typing import Any, Dict, Optional
 from ..models.server_config import (
     ServerInstanceConfig, ServerMeta, ServerConfig, JavaConfig,
     LaunchConfig, DetectionConfig, WorldConfig, BackupConfig,
-    DNSConfig, TunnelConfig, RCONConfig, FeaturesConfig, BackupHooks, BackupRetention, SRVRecordConfig
+    DNSConfig, TunnelConfig, RCONConfig, FeaturesConfig, BackupHooks, BackupRetention, SRVRecordConfig,
+    ServiceConfig, ServiceTunnelConfig
 )
 from ..models.java_profile import JavaRegistry, JavaProfile
 
@@ -73,6 +74,77 @@ def save_yaml(data: Dict[str, Any], file_path: Path) -> bool:
         return False
 
 
+def _parse_services(raw: Any, instance_name: str) -> list:
+    """解析 server.yml 的 services 區塊
+
+    刻意逐欄檢查而非直接 ``ServiceConfig(**item)`` 展開：附加服務的欄位
+    是使用者手寫的，打錯一個字若只丟出 TypeError，最後只會顯示成
+    「解析 server.yml 失敗」，完全看不出是哪個服務的哪個欄位有問題。
+
+    Args:
+        raw: services 區塊的原始資料（預期為 list）
+        instance_name: 實例名稱，僅用於錯誤訊息
+
+    Returns:
+        ServiceConfig 清單；格式不對時回傳空清單並印出警告
+    """
+    if not raw:
+        return []
+
+    if not isinstance(raw, list):
+        print(f"警告: {instance_name} 的 services 必須是清單，已忽略")
+        return []
+
+    valid_fields = {
+        'name', 'type', 'enabled', 'protocol', 'port',
+        'bind_address', 'description', 'config_file', 'sync_config', 'config'
+    }
+    tunnel_fields = {'enabled', 'address', 'port'}
+
+    services = []
+
+    for index, item in enumerate(raw):
+        label = f"services[{index}]"
+
+        if not isinstance(item, dict):
+            print(f"警告: {instance_name} 的 {label} 不是物件，已忽略")
+            continue
+
+        item = dict(item)
+        tunnel_raw = item.pop('tunnel', {}) or {}
+        name = item.get('name') or label
+
+        unknown = set(item) - valid_fields
+        if unknown:
+            print(
+                f"警告: {instance_name} 的附加服務 '{name}' 有無法識別的欄位 "
+                f"{sorted(unknown)}，已忽略這些欄位"
+            )
+            for key in unknown:
+                item.pop(key)
+
+        if not isinstance(tunnel_raw, dict):
+            print(f"警告: {instance_name} 的附加服務 '{name}' 的 tunnel 不是物件，已忽略")
+            tunnel_raw = {}
+        else:
+            tunnel_unknown = set(tunnel_raw) - tunnel_fields
+            if tunnel_unknown:
+                print(
+                    f"警告: {instance_name} 的附加服務 '{name}' 的 tunnel 有無法識別的欄位 "
+                    f"{sorted(tunnel_unknown)}，已忽略這些欄位"
+                )
+                tunnel_raw = {k: v for k, v in tunnel_raw.items() if k in tunnel_fields}
+
+        try:
+            item['tunnel'] = ServiceTunnelConfig(**tunnel_raw)
+            services.append(ServiceConfig(**item))
+        except TypeError as e:
+            # 幾乎只會是缺少 name（唯一的必填欄位）
+            print(f"警告: {instance_name} 的附加服務 '{name}' 設定無效，已忽略 - {e}")
+
+    return services
+
+
 def load_server_config(instance_path: Path) -> Optional[ServerInstanceConfig]:
     """
     載入伺服器實例設定
@@ -127,6 +199,9 @@ def load_server_config(instance_path: Path) -> Optional[ServerInstanceConfig]:
         # RCON 設定
         rcon_data = data.get('rcon', {})
         rcon = RCONConfig(**rcon_data)
+
+        # 附加服務（語音聊天等在伺服器進程內另開 port 的功能）
+        services = _parse_services(data.get('services'), instance_path.name)
         
         # 功能開關
         features = FeaturesConfig(**data.get('features', {}))
@@ -143,6 +218,7 @@ def load_server_config(instance_path: Path) -> Optional[ServerInstanceConfig]:
             dns=dns,
             tunnel=tunnel,
             rcon=rcon,
+            services=services,
             features=features,
             instance_path=instance_path
         )

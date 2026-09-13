@@ -121,6 +121,59 @@ class TunnelConfig:
 
 
 @dataclass
+class ServiceTunnelConfig:
+    """附加服務的對外隧道資訊
+
+    ⚠️ MCSF 不會建立隧道。playit 的隧道一律在網頁控制台建立
+    （CLI 沒有隧道管理指令），這裡只記錄「對外位址」，用於
+    顯示給玩家以及與 mod 設定檔做一致性比對。
+    """
+    enabled: bool = False
+    address: Optional[str] = None  # 隧道主機名，例如 xxx.tun.ply.gg
+    port: Optional[int] = None     # 隧道對外端口（與本機 port 通常不同）
+
+    @property
+    def endpoint(self) -> Optional[str]:
+        """組出 host:port 形式的對外位址（缺少位址時回傳 None）"""
+        if not self.address:
+            return None
+        if self.port:
+            return f"{self.address}:{self.port}"
+        return self.address
+
+
+@dataclass
+class ServiceConfig:
+    """伺服器進程內的附加服務
+
+    指的是由 mod 在 Minecraft 伺服器進程內「額外綁定一個 port」的功能，
+    最典型的是語音聊天（Simple Voice Chat 綁 UDP 24454）。
+
+    🔑 這類服務**不是獨立進程**，所以 MCSF 不負責啟動或停止它們——
+    生命週期跟著 Minecraft 伺服器。MCSF 的職責只有三件：
+      1. 宣告：把 port 與對外位址集中記錄在 server.yml
+      2. 驗證：檢查 port 真的有在監聽、與 mod 設定檔是否一致
+      3. 顯示：把玩家該用的連線位址整理出來
+    """
+    name: str
+    type: str = "generic"          # simple-voice-chat, plasmo-voice, generic
+    enabled: bool = True
+    protocol: str = "udp"          # udp / tcp
+    port: int = 0
+    bind_address: str = ""         # 留空代表沿用 server.properties 的 server-ip
+    description: str = ""
+    # mod 設定檔路徑（相對於 server 根目錄），供一致性比對與同步使用。
+    # 留空時對已知的 type 會套用內建預設路徑。
+    config_file: Optional[str] = None
+    # 是否讓 MCSF 以 server.yml 為單一真相，把設定寫回 mod 的設定檔。
+    # 只對「已知類型」生效——未知類型沒有可靠的欄位對照，一律不寫入。
+    # mod 只在啟動時讀設定檔，所以同步固定在伺服器啟動前執行。
+    sync_config: bool = True
+    tunnel: ServiceTunnelConfig = field(default_factory=ServiceTunnelConfig)
+    config: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class RCONConfig:
     """RCON（遠端控制台）設定"""
     enabled: bool = True  # 是否啟用 RCON
@@ -163,6 +216,8 @@ class ServerInstanceConfig:
     dns: DNSConfig = field(default_factory=DNSConfig)
     tunnel: TunnelConfig = field(default_factory=TunnelConfig)
     rcon: RCONConfig = field(default_factory=RCONConfig)
+    # 伺服器進程內的附加服務（語音聊天等另開 port 的 mod 功能）
+    services: List[ServiceConfig] = field(default_factory=list)
     features: FeaturesConfig = field(default_factory=FeaturesConfig)
     
     # 實例的實際路徑（由系統填充）
@@ -181,6 +236,11 @@ class ServerInstanceConfig:
         if self.instance_path:
             return self.instance_path / "runtime"
         return None
+
+    @property
+    def enabled_services(self) -> List["ServiceConfig"]:
+        """只取啟用中的附加服務"""
+        return [s for s in self.services if s.enabled]
 
     @property
     def backup_path(self) -> Optional[Path]:
@@ -212,5 +272,66 @@ class ServerInstanceConfig:
         
         if self.dns.enabled and not self.dns.domain:
             errors.append("DNS 已啟用但未指定網域名稱")
-        
+
+        errors.extend(self._validate_services())
+
         return len(errors) == 0, errors
+
+    def _validate_services(self) -> List[str]:
+        """驗證附加服務設定
+
+        除了各服務自身的欄位，還要檢查 port 不能互撞、也不能撞到
+        Minecraft 與 RCON 已經佔用的 port——同協定同 port 會讓其中
+        一方綁定失敗，而那個錯誤在 mod 的 log 裡往往很難看出來。
+        """
+        errors: List[str] = []
+        seen: Dict[tuple, str] = {}
+
+        # 已被框架本身佔用的 port（協定, port） -> 用途
+        reserved: Dict[tuple, str] = {}
+        if self.rcon.enabled:
+            reserved[("tcp", self.rcon.port)] = "RCON"
+
+        for index, svc in enumerate(self.services):
+            label = svc.name or f"services[{index}]"
+
+            if not svc.name:
+                errors.append(f"附加服務 services[{index}] 未指定 name")
+
+            protocol = (svc.protocol or "").lower()
+            if protocol not in ("udp", "tcp"):
+                errors.append(
+                    f"附加服務 '{label}' 的 protocol 必須是 udp 或 tcp（目前: {svc.protocol}）"
+                )
+
+            if not isinstance(svc.port, int) or not (1 <= svc.port <= 65535):
+                errors.append(
+                    f"附加服務 '{label}' 的 port 必須在 1-65535 之間（目前: {svc.port}）"
+                )
+            elif protocol in ("udp", "tcp"):
+                key = (protocol, svc.port)
+                if key in seen:
+                    errors.append(
+                        f"附加服務 '{label}' 的 {protocol.upper()} port {svc.port} "
+                        f"與 '{seen[key]}' 重複"
+                    )
+                else:
+                    seen[key] = label
+                if key in reserved:
+                    errors.append(
+                        f"附加服務 '{label}' 的 {protocol.upper()} port {svc.port} "
+                        f"已被 {reserved[key]} 佔用"
+                    )
+
+            # 隧道啟用就必須有對外位址，否則玩家拿不到可用的連線資訊
+            if svc.tunnel.enabled and not svc.tunnel.address:
+                errors.append(
+                    f"附加服務 '{label}' 的隧道已啟用但未指定 tunnel.address"
+                )
+            if svc.tunnel.port is not None and not (1 <= svc.tunnel.port <= 65535):
+                errors.append(
+                    f"附加服務 '{label}' 的 tunnel.port 必須在 1-65535 之間"
+                    f"（目前: {svc.tunnel.port}）"
+                )
+
+        return errors

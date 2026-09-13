@@ -85,6 +85,39 @@ dns:
     # DuckDNS 設定
     # token: "YOUR_DUCKDNS_TOKEN"
 
+# 附加服務：由 mod 在 Minecraft 伺服器進程內額外綁定 port 的功能
+#
+# 最典型的是語音聊天（Simple Voice Chat 綁 UDP 24454）。這類服務不是
+# 獨立進程，生命週期跟著 Minecraft 伺服器，MCSF 不負責啟動或停止它們，
+# 只做三件事：
+#   1. 驗證 —— 宣告的 port 是否真的在監聽（service check）
+#   2. 同步 —— 以本檔為單一真相寫回 mod 自己的設定檔（啟動前自動執行）
+#   3. 顯示 —— 整理出玩家該用的連線位址（status / service list）
+#
+# ⚠️ 隧道必須先在隧道服務商的控制台建立（playit CLI 沒有隧道管理指令），
+#    再把拿到的對外位址填進 tunnel。語音走 UDP，需要獨立於 25565 的 UDP 隧道。
+#
+# services:
+#   - name: voicechat
+#     # 已知類型，MCSF 才知道要讀寫哪個設定檔的哪些欄位。
+#     # 目前內建支援: simple-voice-chat
+#     # 其他值一律當 generic —— 只檢查 port 監聽，不比對也不寫入設定檔
+#     type: simple-voice-chat
+#     enabled: true
+#     description: Simple Voice Chat 語音聊天
+#     protocol: udp          # udp / tcp
+#     port: 24454
+#     bind_address: ''       # 留空 = 沿用 server.properties 的 server-ip
+#     # 啟動前自動把 port / bind_address / 對外位址寫回 mod 設定檔，
+#     # 原檔會備份為 <檔名>.mcsf.bak。設為 false 則只檢查、不改動
+#     sync_config: true
+#     # 非內建類型、或設定檔不在預設路徑時，用這個指定（相對於 server 根目錄）
+#     # config_file: config/voicechat/voicechat-server.properties
+#     tunnel:
+#       enabled: true
+#       address: xxxx.tun.ply.gg   # 隧道主機名
+#       port: 12345                # 隧道對外端口（通常與本機 port 不同）
+
 features:
   allow_internal_backup: true
   allow_auto_restart: false

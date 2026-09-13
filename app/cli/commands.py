@@ -346,6 +346,32 @@ def start(
         console.print("[red]無法載入伺服器設定[/red]")
         raise typer.Exit(1)
     
+    # 附加服務設定同步
+    #
+    # mod 只在啟動時讀自己的設定檔，所以這件事**必須在 launcher.start()
+    # 之前**做完，否則這次啟動仍會沿用舊值。同步失敗不阻擋啟動：語音不通
+    # 是缺陷，但不該因此讓整台伺服器起不來。
+    if config.enabled_services:
+        from ..core.service_manager import ServiceManager
+
+        service_mgr = ServiceManager(config)
+        for outcome in service_mgr.sync_all():
+            if outcome['error']:
+                console.print(
+                    f"[yellow]⚠️  附加服務 '{outcome['name']}' 設定同步失敗: "
+                    f"{outcome['error']}[/yellow]"
+                )
+            elif outcome['changed']:
+                console.print(
+                    f"[cyan]已同步附加服務 '{outcome['name']}' 的設定:[/cyan]"
+                )
+                for key, before, after in outcome['changed']:
+                    console.print(f"  [dim]{key}:[/dim] {before} → [green]{after}[/green]")
+
+        # 同步之後仍殘留的不一致（例如 port=-1 這種需要人為判斷的情況）
+        for warning in service_mgr.check_all():
+            console.print(f"[yellow]⚠️  {warning}[/yellow]")
+
     # 啟動伺服器
     java_resolver = get_java_resolver()
     launcher = ServerLauncher(config, java_resolver)
@@ -621,6 +647,9 @@ def status(server_name: str):
     from rich.tree import Tree
     
     # 狀態顏色
+    # ⚠️ key 必須是小寫 —— ServerState 的值是 "running" / "stopped" 這類
+    # 小寫字串（見 models/instance_status.py），用大寫會每次查表都 miss，
+    # 結果狀態永遠不上色、圖示永遠退回 fallback。
     state_colors = {
         "unknown": "white",
         "stopped": "red",
@@ -651,9 +680,6 @@ def status(server_name: str):
     server_branch.add(f"狀態: [bold {status_color}]{server_status.state.value}[/bold {status_color}]")
     server_branch.add(f"PID: {server_status.pid if server_status.pid else 'N/A'}")
     server_branch.add(f"運行時間: {server_status.get_uptime_string()}")
-    # ⚠️ key 必須是小寫 —— ServerState 的值是 "running" / "stopped" 這類
-    # 小寫字串（見 models/instance_status.py），用大寫會每次查表都 miss，
-    # 結果狀態永遠不上色、圖示永遠退回 fallback。
     server_branch.add(f"Java: {config.java.profile}")
     
     # 網絡配置分支
@@ -693,7 +719,42 @@ def status(server_name: str):
         network_branch.add(f"RCON: [green]✓ 啟用[/green] (端口: {config.rcon.port})")
     else:
         network_branch.add("RCON: [dim]停用[/dim]")
-    
+
+    # 附加服務（語音聊天等在伺服器進程內另開 port 的功能）
+    if config.enabled_services:
+        from ..core.service_manager import ServiceManager
+
+        service_mgr = ServiceManager(config)
+        server_running = server_status.state.value == "running"
+        service_branch = tree.add("[bold]🎧 附加服務[/bold]")
+
+        for info in service_mgr.get_status(check_listening=server_running):
+            label = info['display_name'] or info['type']
+            sub = service_branch.add(
+                f"[cyan]{info['name']}[/cyan] [dim]({label})[/dim]"
+            )
+            sub.add(f"本機: {info['protocol'].upper()} {info['port']}")
+
+            # listening 為 None 代表無法判斷（權限不足或伺服器沒跑），
+            # 不可顯示成「未監聽」——那是完全不同的結論
+            if info['listening'] is True:
+                sub.add("監聽: [green]✓ 正在監聽[/green]")
+            elif info['listening'] is False:
+                sub.add("監聽: [red]✗ 沒有在監聽[/red]")
+            elif server_running:
+                sub.add("監聽: [dim]無法判斷（權限不足）[/dim]")
+
+            if info['tunnel_enabled']:
+                if info['player_endpoint']:
+                    sub.add(f"玩家連線位址: [bold green]{info['player_endpoint']}[/bold green]")
+                else:
+                    sub.add("玩家連線位址: [red]隧道已啟用但未設定 tunnel.address[/red]")
+            else:
+                sub.add("隧道: [dim]停用（玩家需直連本機對外位址）[/dim]")
+
+            for warning in info['warnings']:
+                sub.add(f"[yellow]⚠️  {warning}[/yellow]")
+
     console.print()
     console.print(Panel(tree, title="[bold]伺服器資訊[/bold]", border_style="cyan"))
     console.print()
@@ -1406,6 +1467,245 @@ def java_validate():
 
 
 # Tunnel 相關指令
+# 附加服務相關指令
+service_app = typer.Typer()
+app.add_typer(service_app, name="service", help="附加服務管理指令（語音聊天等）")
+
+
+def _load_service_manager(server_name: str):
+    """載入指定伺服器的附加服務管理器與設定"""
+    from ..core.service_manager import ServiceManager
+    from ..utils.yaml_loader import load_server_config
+
+    scanner = get_scanner()
+    instance_path = scanner.find_instance(server_name)
+
+    if not instance_path:
+        console.print(f"[red]錯誤: 找不到伺服器 '{server_name}'[/red]")
+        raise typer.Exit(1)
+
+    config = load_server_config(instance_path)
+    if not config:
+        console.print("[red]無法載入伺服器設定[/red]")
+        raise typer.Exit(1)
+
+    return ServiceManager(config), config
+
+
+@service_app.command("list")
+def service_list(server_name: str):
+    """列出附加服務
+
+    範例:
+        python -m app.main service list dc
+    """
+    service_mgr, config = _load_service_manager(server_name)
+
+    if not config.services:
+        console.print()
+        console.print(f"[dim]{server_name} 沒有設定任何附加服務[/dim]")
+        console.print("[dim]在 server.yml 的 services 區塊新增即可[/dim]")
+        console.print()
+        return
+
+    table = Table(title=f"附加服務: {server_name}")
+    table.add_column("名稱", style="cyan")
+    table.add_column("類型")
+    table.add_column("狀態")
+    table.add_column("本機端口")
+    table.add_column("玩家連線位址")
+
+    for svc in config.services:
+        protocol = (svc.protocol or "").upper()
+
+        if not svc.enabled:
+            table.add_row(
+                svc.name,
+                svc.type,
+                "[dim]停用[/dim]",
+                f"{protocol} {svc.port}",
+                "[dim]—[/dim]"
+            )
+            continue
+
+        endpoint = service_mgr.get_player_endpoint(svc)
+        if svc.tunnel.enabled:
+            endpoint_text = endpoint or "[red]未設定 tunnel.address[/red]"
+        else:
+            endpoint_text = "[dim]直連（未走隧道）[/dim]"
+
+        table.add_row(
+            svc.name,
+            svc.type,
+            "[green]啟用[/green]",
+            f"{protocol} {svc.port}",
+            endpoint_text
+        )
+
+    console.print()
+    console.print(table)
+    console.print()
+
+
+@service_app.command("check")
+def service_check(server_name: str):
+    """檢查附加服務：設定一致性、端口監聽、隧道位址解析
+
+    範例:
+        python -m app.main service check dc
+    """
+    import socket
+
+    service_mgr, config = _load_service_manager(server_name)
+
+    if not config.enabled_services:
+        console.print()
+        console.print(f"[dim]{server_name} 沒有啟用中的附加服務[/dim]")
+        console.print()
+        return
+
+    # 先跑 server.yml 自身的結構驗證（port 互撞、缺欄位這類問題）
+    valid, errors = config.validate()
+    config_errors = [e for e in errors if '附加服務' in e]
+
+    console.print()
+    console.print(f"[bold]附加服務檢查: {server_name}[/bold]")
+    console.print()
+
+    issues = 0
+
+    if config_errors:
+        console.print("[bold red]設定錯誤:[/bold red]")
+        for error in config_errors:
+            console.print(f"  [red]✗ {error}[/red]")
+            issues += 1
+        console.print()
+
+    for info in service_mgr.get_status(check_listening=True):
+        console.print(
+            f"[bold cyan]{info['name']}[/bold cyan] [dim]({info['display_name']})[/dim]"
+        )
+        console.print(f"  本機: {info['protocol'].upper()} {info['port']}")
+
+        if not info['known_type']:
+            console.print(
+                f"  [dim]類型 '{info['type']}' 不是內建已知類型，"
+                f"略過設定檔比對與同步[/dim]"
+            )
+
+        # 端口監聽。listening 為 None 代表無法判斷，不可說成「沒監聽」
+        if info['listening'] is True:
+            console.print("  [green]✓ 端口正在監聽[/green]")
+        elif info['listening'] is False:
+            console.print(
+                "  [yellow]○ 端口沒有在監聽[/yellow]"
+                " [dim](伺服器未啟動時屬正常)[/dim]"
+            )
+        else:
+            console.print("  [dim]端口監聽狀態無法判斷（權限不足）[/dim]")
+
+        # 隧道位址解析
+        if info['tunnel_enabled']:
+            endpoint = info['tunnel_endpoint']
+            if not endpoint:
+                console.print("  [red]✗ 隧道已啟用但未設定 tunnel.address[/red]")
+                issues += 1
+            else:
+                host = endpoint.split(':')[0]
+                try:
+                    addresses = sorted(
+                        set(item[4][0] for item in socket.getaddrinfo(host, None))
+                    )
+                    console.print(
+                        f"  [green]✓ 隧道位址可解析[/green] {host} → {', '.join(addresses)}"
+                    )
+                except socket.gaierror as e:
+                    console.print(f"  [red]✗ 隧道位址無法解析: {host} ({e})[/red]")
+                    issues += 1
+                console.print(f"  玩家連線位址: [bold green]{endpoint}[/bold green]")
+
+        # 設定檔一致性
+        if info['warnings']:
+            for warning in info['warnings']:
+                console.print(f"  [yellow]⚠️  {warning}[/yellow]")
+                issues += 1
+        elif info['known_type']:
+            console.print("  [green]✓ 設定檔與 server.yml 一致[/green]")
+
+        console.print()
+
+    if issues == 0:
+        console.print("[bold green]✓ 全部檢查通過[/bold green]")
+        console.print()
+    else:
+        console.print(f"[bold yellow]發現 {issues} 個問題[/bold yellow]")
+        console.print(
+            f"[dim]設定不一致可執行: python -m app.main service sync {server_name}[/dim]"
+        )
+        console.print()
+
+
+@service_app.command("sync")
+def service_sync(
+    server_name: str,
+    dry_run: bool = typer.Option(
+        False, "--dry-run", "-n", help="只顯示會變更什麼，不實際寫入"
+    )
+):
+    """把 server.yml 的設定同步到 mod 的設定檔
+
+    mod 只在啟動時讀設定檔，所以對運行中的伺服器同步不會立即生效，
+    需要重啟才會套用。
+
+    範例:
+        python -m app.main service sync dc --dry-run
+        python -m app.main service sync dc
+    """
+    service_mgr, config = _load_service_manager(server_name)
+
+    if not config.enabled_services:
+        console.print()
+        console.print(f"[dim]{server_name} 沒有啟用中的附加服務[/dim]")
+        console.print()
+        return
+
+    results = service_mgr.sync_all(dry_run=dry_run)
+
+    console.print()
+    if not results:
+        console.print(
+            "[dim]沒有可同步的服務（未知類型或已關閉 sync_config）[/dim]"
+        )
+        console.print()
+        return
+
+    changed_total = 0
+    for outcome in results:
+        if outcome['error']:
+            console.print(f"[red]✗ {outcome['name']}: {outcome['error']}[/red]")
+            continue
+
+        if not outcome['changed']:
+            console.print(f"[green]✓ {outcome['name']}: 已是最新，無需變更[/green]")
+            continue
+
+        changed_total += len(outcome['changed'])
+        verb = "將變更" if dry_run else "已變更"
+        console.print(f"[cyan]{outcome['name']} {verb}:[/cyan]")
+        console.print(f"  [dim]{outcome['config_file']}[/dim]")
+        for key, before, after in outcome['changed']:
+            console.print(f"  [dim]{key}:[/dim] {before} → [green]{after}[/green]")
+
+    console.print()
+    if changed_total and dry_run:
+        console.print("[dim]這是 dry-run，未實際寫入。移除 --dry-run 才會套用[/dim]")
+        console.print()
+    elif changed_total:
+        console.print("[dim]原始設定檔已備份為 <檔名>.mcsf.bak[/dim]")
+        console.print("[yellow]⚠️  需要重啟伺服器才會生效[/yellow]")
+        console.print()
+
+
 tunnel_app = typer.Typer()
 app.add_typer(tunnel_app, name="tunnel", help="隧道管理指令")
 
