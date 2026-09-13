@@ -622,18 +622,22 @@ def status(server_name: str):
     
     # 狀態顏色
     state_colors = {
-        "STOPPED": "red",
-        "STARTING": "yellow",
-        "RUNNING": "green",
-        "STOPPING": "yellow",
-        "ERROR": "red"
+        "unknown": "white",
+        "stopped": "red",
+        "starting": "yellow",
+        "running": "green",
+        "stopping": "yellow",
+        "crashed": "red",
+        "error": "red"
     }
     state_icons = {
-        "STOPPED": "⭕",
-        "STARTING": "🔄",
-        "RUNNING": "✅",
-        "STOPPING": "🔄",
-        "ERROR": "❌"
+        "unknown": "❔",
+        "stopped": "⭕",
+        "starting": "🔄",
+        "running": "✅",
+        "stopping": "🔄",
+        "crashed": "💥",
+        "error": "❌"
     }
     
     status_color = state_colors.get(server_status.state.value, "white")
@@ -647,6 +651,9 @@ def status(server_name: str):
     server_branch.add(f"狀態: [bold {status_color}]{server_status.state.value}[/bold {status_color}]")
     server_branch.add(f"PID: {server_status.pid if server_status.pid else 'N/A'}")
     server_branch.add(f"運行時間: {server_status.get_uptime_string()}")
+    # ⚠️ key 必須是小寫 —— ServerState 的值是 "running" / "stopped" 這類
+    # 小寫字串（見 models/instance_status.py），用大寫會每次查表都 miss，
+    # 結果狀態永遠不上色、圖示永遠退回 fallback。
     server_branch.add(f"Java: {config.java.profile}")
     
     # 網絡配置分支
