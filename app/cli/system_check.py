@@ -34,20 +34,21 @@ def check_python_version():
 
 def check_dependencies():
     """檢查 Python 依賴套件"""
+    # (套件名稱, 匯入名稱) —— 兩者不一定相同，例如 PyYAML 的模組名是 yaml
     dependencies = [
-        'typer',
-        'rich',
-        'PyYAML',
-        'requests',
-        'psutil'
+        ('typer', 'typer'),
+        ('rich', 'rich'),
+        ('PyYAML', 'yaml'),
+        ('requests', 'requests'),
+        ('psutil', 'psutil'),
     ]
-    
+
     results = []
     all_installed = True
-    
-    for dep in dependencies:
+
+    for dep, module in dependencies:
         try:
-            __import__(dep.lower().replace('-', '_'))
+            __import__(module)
             results.append({'name': dep, 'status': True, 'version': 'Installed'})
         except ImportError:
             results.append({'name': dep, 'status': False, 'version': 'Missing'})
