@@ -61,12 +61,45 @@ def kill_process(pid: int, force: bool = False) -> bool:
         return False
 
 
+def kill_process_tree(pid: int) -> bool:
+    """
+    強制終止程序及其所有子孫程序
+
+    用於透過包裝層（橋接程序、cmd /c 啟動腳本）啟動的伺服器：
+    只殺最外層會留下真正的 java 進程繼續佔著 port。
+
+    Args:
+        pid: 最外層程序 ID
+
+    Returns:
+        是否成功
+    """
+    try:
+        root = psutil.Process(pid)
+        targets = root.children(recursive=True) + [root]
+    except psutil.NoSuchProcess:
+        return True
+
+    for proc in targets:
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+
+    _, alive = psutil.wait_procs(targets, timeout=10)
+    if alive:
+        print(f"錯誤: 仍有程序未結束 - {[p.pid for p in alive]}")
+        return False
+    return True
+
+
 def start_process(
     command: List[str],
     cwd: Path,
     stdout_file: Optional[Path] = None,
     stderr_file: Optional[Path] = None,
-    attach: bool = False
+    attach: bool = False,
+    env: Optional[dict] = None
 ) -> Optional[subprocess.Popen]:
     """
     啟動子程序
@@ -77,6 +110,7 @@ def start_process(
         stdout_file: 標準輸出重定向檔案
         stderr_file: 標準錯誤重定向檔案
         attach: 是否附加到終端（顯示即時輸出）
+        env: 環境變數（None 表示沿用目前環境）
     
     Returns:
         Popen 物件，失敗時回傳 None
@@ -111,6 +145,7 @@ def start_process(
             stdout=stdout if stdout else None,
             stderr=stderr if stderr else None,
             stdin=subprocess.PIPE,
+            env=env,
             creationflags=creation_flags
         )
         

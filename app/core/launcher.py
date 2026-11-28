@@ -6,7 +6,9 @@
 
 from pathlib import Path
 from typing import Optional, List
+import os
 import subprocess
+import sys
 import time
 from datetime import datetime
 import json
@@ -15,7 +17,9 @@ from ..models.server_config import ServerInstanceConfig
 from ..models.instance_status import InstanceStatus, ServerState
 from ..core.path_resolver import PathResolver
 from ..core.java_resolver import JavaResolver
-from ..utils.process import start_process, send_command, is_process_running, kill_process
+from ..utils.process import (
+    start_process, send_command, is_process_running, kill_process, kill_process_tree
+)
 import re
 
 
@@ -112,6 +116,22 @@ class ServerLauncher:
             print(f"錯誤: 無法解析 Java profile '{self.config.java.profile}'")
             return None
         
+        self._java_path = java_path
+
+        if self._is_script_target():
+            # 啟動腳本模式：交給伺服器自帶的腳本（例如 Hytale 的 start.bat
+            # 會處理自動更新與 exit code 8 重啟）。Java 透過環境變數注入，
+            # 記憶體等 JVM 參數由腳本自己讀取，min/max_memory 不套用。
+            # 一律用絕對路徑：環境有 NoDefaultCurrentDirectoryInExePath=1 時，
+            # cmd 不會在工作目錄裡找 start.bat
+            target = str(self.paths.get_startup_jar().resolve())
+            if sys.platform == 'win32':
+                command = ['cmd', '/c', target]
+            else:
+                command = ['sh', target]
+            command.extend(self.config.launch.server_args)
+            return command
+
         # 建立指令
         command = [str(java_path)]
         
@@ -149,6 +169,89 @@ class ServerLauncher:
         
         return command
     
+    def _is_script_target(self) -> bool:
+        """啟動目標是否為腳本（.bat / .cmd / .sh）而非 jar"""
+        return self.config.server.startup_target.lower().endswith(('.bat', '.cmd', '.sh'))
+
+    def _build_env(self) -> Optional[dict]:
+        """
+        建立子程序環境變數
+
+        只有啟動腳本模式需要：把 JAVA_HOME 與 PATH 指向 java profile，
+        讓腳本裡的 `java` 用到正確版本（系統 PATH 上的 java 可能是別的版本）。
+        jar 模式直接以絕對路徑呼叫 java，沿用目前環境即可。
+        """
+        java_path = getattr(self, '_java_path', None)
+        if not self._is_script_target() or not java_path:
+            return None
+        env = os.environ.copy()
+        java_bin = Path(java_path).parent
+        env['JAVA_HOME'] = str(java_bin.parent)
+        env['PATH'] = str(java_bin) + os.pathsep + env.get('PATH', '')
+        return env
+
+    def _start_with_bridge(self, command: List[str], log_file: Path,
+                           env: Optional[dict]) -> Optional[subprocess.Popen]:
+        """
+        透過主控台橋接程序啟動伺服器（console_bridge 模式）
+
+        橋接程序常駐並持有伺服器 stdin，之後的 stop / send 即使在另一次
+        CLI 呼叫中，也能把指令寫進 runtime/console.in 送進主控台。
+        """
+        from .console_bridge import build_bridge_command
+
+        bridge_cmd = build_bridge_command(
+            self.paths.get_console_inbox().resolve(),
+            self.paths.get_server_root().resolve(),
+            command
+        )
+        creation_flags = 0
+        if sys.platform == 'win32':
+            # 獨立的程序群組：CLI 終端的 Ctrl+C 不會連帶打斷伺服器
+            creation_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+
+        try:
+            log = open(log_file, 'w', encoding='utf-8')
+            process = subprocess.Popen(
+                bridge_cmd,
+                # -m app.main 需要在專案根目錄下執行
+                cwd=str(Path(__file__).resolve().parents[2]),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                creationflags=creation_flags
+            )
+        except Exception as e:
+            print(f"錯誤: 啟動主控台橋接失敗 - {e}")
+            return None
+
+        # 參數錯誤之類的問題會讓橋接立刻結束，這裡先攔下來
+        time.sleep(1)
+        if process.poll() is not None:
+            print(f"錯誤: 主控台橋接立即結束（結束碼 {process.returncode}），請查看 {log_file}")
+            return None
+        return process
+
+    def send_console_command(self, command: str) -> bool:
+        """
+        送一行指令到伺服器主控台（不經 RCON）
+
+        console_bridge 模式寫入收件檔，由橋接轉送；否則只能用本次
+        啟動時持有的 Popen stdin（CLI 重新呼叫後就沒有了）。
+        """
+        if self.config.launch.console_bridge:
+            inbox = self.paths.get_console_inbox()
+            if not inbox.exists():
+                print(f"⚠️  找不到主控台收件檔: {inbox}")
+                return False
+            with open(inbox, 'ab') as f:
+                f.write((command + '\n').encode('utf-8'))
+            return True
+        if self.process:
+            return send_command(self.process, command)
+        return False
+
     # 掛鉤指令的逾時上限（秒）。掛鉤是輔助性質，不該讓伺服器無限期等下去。
     HOOK_TIMEOUT = 60
 
@@ -356,7 +459,9 @@ class ServerLauncher:
         print("="*60)
         
         props_info = self._check_server_properties()
-        if props_info['exists']:
+        if not self.config.is_minecraft:
+            print(f"伺服器類型: {self.config.server.type}（略過 server.properties 檢查）")
+        elif props_info['exists']:
             print(f"server-ip: {props_info['server_ip'] or '(未設定，默認 all interfaces)'}")
             print(f"server-port: {props_info['server_port'] or '25565'}")
             print(f"online-mode: {props_info['online_mode']}")
@@ -461,12 +566,17 @@ class ServerLauncher:
             print("="*60)
         
         # 啟動程序
-        self.process = start_process(
-            command=command,
-            cwd=self.paths.get_server_root(),
-            stdout_file=log_file,
-            attach=attach
-        )
+        env = self._build_env()
+        if self.config.launch.console_bridge and not attach:
+            self.process = self._start_with_bridge(command, log_file, env)
+        else:
+            self.process = start_process(
+                command=command,
+                cwd=self.paths.get_server_root(),
+                stdout_file=log_file,
+                attach=attach,
+                env=env
+            )
         
         if not self.process:
             self.status.update_state(ServerState.ERROR, "無法啟動程序")
@@ -584,7 +694,7 @@ class ServerLauncher:
             graceful_stop_success = self._try_rcon_stop()
         
         # 策略 2: 如果 RCON 失敗或不可用，嘗試透過 stdin 發送命令
-        if not graceful_stop_success and self.process:
+        if not graceful_stop_success and (self.process or self.config.launch.console_bridge):
             graceful_stop_success = self._try_stdin_stop()
         
         # 等待程序結束
@@ -615,7 +725,11 @@ class ServerLauncher:
         # 策略 3: 強制終止（作為最後手段）
         print("嘗試強制終止進程...")
         if self.status.pid:
-            if kill_process(self.status.pid, force=True):
+            # 經過橋接或啟動腳本時，真正的 java 在子孫程序裡，要整棵殺掉
+            wrapped = self.config.launch.console_bridge or self._is_script_target()
+            killed = (kill_process_tree(self.status.pid) if wrapped
+                      else kill_process(self.status.pid, force=True))
+            if killed:
                 self.status.update_state(ServerState.STOPPED)
                 self._remove_pid()
                 print("⚠️  伺服器已強制停止（可能有數據未保存）")
@@ -723,7 +837,7 @@ class ServerLauncher:
             stop_cmd = self.config.launch.stop_command
             print(f"嘗試透過 stdin 發送停止指令: {stop_cmd}")
             
-            if send_command(self.process, stop_cmd):
+            if self.send_console_command(stop_cmd):
                 print(f"✓ stdin stop 命令已發送")
                 return True
             else:
@@ -735,8 +849,12 @@ class ServerLauncher:
     
     def restart(self) -> bool:
         """
-        重啟伺服器
-        
+        重啟伺服器（低階版本：只有 stop + start）
+
+        ⚠️ CLI 不要用這個。它**不做 Mojang 公鑰守衛、也不做附加服務設定同步**，
+           重啟後可能整場驗證失效卻毫無提示。CLI 請用 commands.py 的 restart 指令
+           （走 _run_start_sequence）。這裡保留給不需要那些檢查的程式化呼叫。
+
         Returns:
             是否成功
         """

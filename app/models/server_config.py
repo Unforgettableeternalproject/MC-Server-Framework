@@ -45,6 +45,9 @@ class LaunchConfig:
     prelaunch_hooks: List[str] = field(default_factory=list)
     postlaunch_hooks: List[str] = field(default_factory=list)
     stop_command: str = "stop"
+    # 以常駐的橋接程序持有伺服器 stdin（給沒有 RCON 的伺服器，例如 Hytale）。
+    # 啟用後 stop / send 會把指令寫進 runtime/console.in，由橋接轉送。
+    console_bridge: bool = False
 
 
 @dataclass
@@ -236,6 +239,11 @@ class ServerInstanceConfig:
         if self.instance_path:
             return self.instance_path / "runtime"
         return None
+
+    @property
+    def is_minecraft(self) -> bool:
+        """是否為 Minecraft 伺服器（server.properties、Mojang 公鑰守衛等只對它有意義）"""
+        return self.server.type.lower().startswith("minecraft")
 
     @property
     def enabled_services(self) -> List["ServiceConfig"]:

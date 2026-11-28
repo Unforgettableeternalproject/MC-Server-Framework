@@ -114,6 +114,10 @@ class PathResolver:
         """取得 session log 檔案路徑"""
         return self.get_runtime_path() / "session.log"
     
+    def get_console_inbox(self) -> Path:
+        """取得主控台橋接的指令收件檔（console_bridge 模式用）"""
+        return self.get_runtime_path() / "console.in"
+
     def get_dns_state_file(self) -> Path:
         """取得 DNS 狀態檔案路徑"""
         return self.get_runtime_path() / "dns_state.json"

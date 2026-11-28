@@ -32,6 +32,9 @@ console = Console()
 # 公鑰抓取失敗時，自動重啟的最大次數
 AUTH_MAX_RETRIES = 2
 
+# restart 時，stop 與 start 之間的等待秒數（讓遊戲埠與隧道釋放）
+RESTART_GRACE_SECONDS = 5
+
 # 全域設定
 SERVERS_ROOT = Path("servers")
 CONFIG_ROOT = Path("config")
@@ -307,28 +310,16 @@ def init(server_name: str):
     console.print(f"然後編輯設定檔: {instance_path / 'server.yml'}")
 
 
-@app.command()
-def start(
-    server_name: str,
-    attach: bool = typer.Option(False, "--attach", "-a", help="附加到終端，顯示即時日誌"),
-    no_auth_check: bool = typer.Option(
-        False, "--no-auth-check",
-        help="略過 Mojang 公鑰檢查（預設會檢查，失敗時自動重啟）"
-    )
-):
-    """啟動伺服器（自動配置 RCON 和隧道）
-    
-    範例:
-        python -m app.main start dc              # 後台啟動
-        python -m app.main start dc --attach     # 附加模式，顯示即時日誌
+def _load_config_or_exit(server_name: str):
+    """找到實例並載入設定，失敗就直接結束
+
+    start / restart 共用，兩邊的錯誤訊息保持一致。
     """
-    from ..core.launcher import ServerLauncher
     from ..utils.yaml_loader import load_server_config
-    from rich.progress import Progress, SpinnerColumn, TextColumn
-    
+
     scanner = get_scanner()
     instance_path = scanner.find_instance(server_name)
-    
+
     if not instance_path:
         console.print()
         console.print(Panel(
@@ -339,13 +330,22 @@ def start(
         ))
         console.print()
         raise typer.Exit(1)
-    
-    # 載入設定
+
     config = load_server_config(instance_path)
     if not config:
         console.print("[red]無法載入伺服器設定[/red]")
         raise typer.Exit(1)
-    
+
+    return config
+
+
+def _run_start_sequence(server_name, config, launcher, attach, no_auth_check):
+    """啟動流程的共用主體：附加服務同步 → 啟動 → Mojang 公鑰守衛 → 結果回報
+
+    🚨 restart 一定要走這裡，不可以直接呼叫 launcher.restart()。
+       launcher 層的 restart 只有 stop + start，會**整個繞過公鑰守衛與附加服務同步**，
+       重啟後很可能全場玩家被「Authentication servers are down」擋下卻沒有任何提示。
+    """
     # 附加服務設定同步
     #
     # mod 只在啟動時讀自己的設定檔，所以這件事**必須在 launcher.start()
@@ -373,9 +373,6 @@ def start(
             console.print(f"[yellow]⚠️  {warning}[/yellow]")
 
     # 啟動伺服器
-    java_resolver = get_java_resolver()
-    launcher = ServerLauncher(config, java_resolver)
-    
     if not attach:
         console.print()
         console.print(f"[bold cyan]🚀 啟動伺服器: {config.meta.display_name}[/bold cyan]")
@@ -389,7 +386,7 @@ def start(
     # authlib **不會重試**，該台伺服器的驗證整場失效，所有玩家都會看到
     # 「Authentication servers are down」，只能重開。
     # 因此這裡不預測、只驗證：偵測到失敗就自動重啟。
-    if started and not attach and not no_auth_check:
+    if started and not attach and not no_auth_check and config.is_minecraft:
         for attempt in range(1, AUTH_MAX_RETRIES + 1):
             console.print()
             console.print("[dim]等待載入完成，檢查 Mojang 公鑰抓取狀態...[/dim]")
@@ -423,13 +420,18 @@ def start(
 
     if started:
         if not attach:
+            # console 指令走 RCON；橋接模式的伺服器只能用 send
+            if config.launch.console_bridge:
+                console_hint = f'送出指令: python -m app.main send {server_name} "<指令>"'
+            else:
+                console_hint = f"進入控制台: python -m app.main console {server_name}"
             console.print()
             console.print(Panel(
                 f"[green]✅ 伺服器已成功啟動[/green]\n\n"
                 f"PID: [cyan]{launcher.status.pid}[/cyan]\n"
                 f"狀態: [green]{launcher.status.state.value}[/green]\n\n"
                 f"[dim]查看日誌: python -m app.main logs {server_name} --follow[/dim]\n"
-                f"[dim]進入控制台: python -m app.main console {server_name}[/dim]",
+                f"[dim]{console_hint}[/dim]",
                 title=f"[bold green]伺服器 {server_name} 運行中[/bold green]",
                 border_style="green"
             ))
@@ -444,6 +446,29 @@ def start(
         ))
         console.print()
         raise typer.Exit(1)
+
+
+@app.command()
+def start(
+    server_name: str,
+    attach: bool = typer.Option(False, "--attach", "-a", help="附加到終端，顯示即時日誌"),
+    no_auth_check: bool = typer.Option(
+        False, "--no-auth-check",
+        help="略過 Mojang 公鑰檢查（預設會檢查，失敗時自動重啟）"
+    )
+):
+    """啟動伺服器（自動配置 RCON 和隧道）
+
+    範例:
+        python -m app.main start dc              # 後台啟動
+        python -m app.main start dc --attach     # 附加模式，顯示即時日誌
+    """
+    from ..core.launcher import ServerLauncher
+
+    config = _load_config_or_exit(server_name)
+    launcher = ServerLauncher(config, get_java_resolver())
+
+    _run_start_sequence(server_name, config, launcher, attach, no_auth_check)
 
 
 @app.command()
@@ -583,36 +608,52 @@ def logs(
 
 
 @app.command()
-def restart(server_name: str):
-    """重啟伺服器（停止後重新啟動）
-    
+def restart(
+    server_name: str,
+    attach: bool = typer.Option(False, "--attach", "-a", help="附加到終端，顯示即時日誌"),
+    no_auth_check: bool = typer.Option(
+        False, "--no-auth-check",
+        help="略過 Mojang 公鑰檢查（預設會檢查，失敗時自動重啟）"
+    )
+):
+    """重啟伺服器（停止後重新啟動，等同 stop + start）
+
     範例:
         python -m app.main restart dc
+        python -m app.main restart dc --attach
     """
     from ..core.launcher import ServerLauncher
-    from ..utils.yaml_loader import load_server_config
-    
-    scanner = get_scanner()
-    instance_path = scanner.find_instance(server_name)
-    
-    if not instance_path:
-        console.print(f"[red]錯誤: 找不到伺服器 '{server_name}'[/red]")
-        raise typer.Exit(1)
-    
-    config = load_server_config(instance_path)
-    if not config:
-        console.print("[red]無法載入伺服器設定[/red]")
-        raise typer.Exit(1)
-    
-    java_resolver = get_java_resolver()
-    launcher = ServerLauncher(config, java_resolver)
-    
-    console.print(f"重啟伺服器: {server_name}")
-    if launcher.restart():
-        console.print(f"[green]✓ 伺服器已重啟[/green]")
+
+    config = _load_config_or_exit(server_name)
+    launcher = ServerLauncher(config, get_java_resolver())
+
+    console.print()
+    console.print(f"[bold cyan]🔄 重啟伺服器: {config.meta.display_name}[/bold cyan]")
+    console.print()
+
+    if launcher.is_running():
+        console.print(f"[bold yellow]⏹️  停止中...[/bold yellow]")
+        if not launcher.stop():
+            console.print()
+            console.print(Panel(
+                "[red]停止失敗，已中止重啟[/red]\n\n"
+                "[dim]伺服器仍維持原狀，未被強制中斷。[/dim]\n"
+                f"[dim]檢查狀態: python -m app.main status {server_name}[/dim]",
+                title="[bold red]錯誤[/bold red]",
+                border_style="red"
+            ))
+            console.print()
+            raise typer.Exit(1)
+
+        # 等遊戲埠與隧道真正釋放再起，否則新進程會綁不到 port。
+        # 秒數與公鑰守衛的自動重啟一致（launcher.stop() 回傳只代表進程已結束）。
+        console.print(f"[dim]等待 {RESTART_GRACE_SECONDS} 秒讓連接埠與隧道釋放...[/dim]")
+        time.sleep(RESTART_GRACE_SECONDS)
     else:
-        console.print("[red]重啟失敗[/red]")
-        raise typer.Exit(1)
+        console.print("[dim]伺服器原本就沒有在運行，直接啟動。[/dim]")
+
+    # 走與 start 完全相同的流程——公鑰守衛、附加服務同步一個都不能少
+    _run_start_sequence(server_name, config, launcher, attach, no_auth_check)
 
 
 @app.command()
@@ -2038,7 +2079,12 @@ def server_send(
     server_name: str,
     command: str = typer.Argument(..., help="要執行的指令（不需要前綴 /）")
 ):
-    """發送單個指令到伺服器 RCON"""
+    """發送單個指令到伺服器（RCON；console_bridge 模式則寫入主控台）
+
+    範例:
+        python -m app.main send dc "list"
+        python -m app.main send hytale "/who"
+    """
     from ..core.rcon_manager import RCONManager, RCONError, get_rcon_config_from_properties
     from ..utils.yaml_loader import load_server_config
     from ..core.path_resolver import PathResolver
@@ -2054,6 +2100,21 @@ def server_send(
     if not config:
         console.print("[red]無法載入伺服器設定[/red]")
         raise typer.Exit(1)
+    
+    # 主控台橋接模式：沒有 RCON 回應可讀，結果要看日誌
+    if config.launch.console_bridge:
+        from ..core.launcher import ServerLauncher
+
+        launcher = ServerLauncher(config, get_java_resolver())
+        if not launcher.is_running():
+            console.print(f"[yellow]伺服器 {server_name} 未運行[/yellow]")
+            raise typer.Exit(1)
+        if not launcher.send_console_command(command):
+            console.print("[red]指令送出失敗[/red]")
+            raise typer.Exit(1)
+        console.print(f"[green]✓ 已送出:[/green] {command}")
+        console.print(f"[dim]查看回應: python -m app.main logs {server_name} -n 20[/dim]")
+        return
     
     # 檢查 RCON 是否啟用
     if not config.rcon.enabled:
