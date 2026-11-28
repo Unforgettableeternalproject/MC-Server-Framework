@@ -59,6 +59,38 @@ class TunnelManager:
             print(f"不支援的隧道類型: {tunnel_type}")
             return False
     
+    # 保留的舊日誌份數
+    LOG_KEEP = 3
+
+    @classmethod
+    def _rotate_log(cls, log_file: Path, keep: Optional[int] = None):
+        """
+        輪替日誌檔（playit.log → playit.log.1 → .2 → ...）
+
+        Args:
+            log_file: 目前的日誌檔路徑
+            keep: 保留幾份舊日誌，預設 LOG_KEEP
+        """
+        keep = cls.LOG_KEEP if keep is None else keep
+
+        try:
+            if not log_file.exists():
+                return
+
+            # 刪掉最舊的一份
+            oldest = log_file.with_name(f"{log_file.name}.{keep}")
+            oldest.unlink(missing_ok=True)
+
+            # .2 → .3、.1 → .2 ...
+            for index in range(keep - 1, 0, -1):
+                src = log_file.with_name(f"{log_file.name}.{index}")
+                if src.exists():
+                    src.replace(log_file.with_name(f"{log_file.name}.{index + 1}"))
+
+            log_file.replace(log_file.with_name(f"{log_file.name}.1"))
+        except OSError as e:
+            print(f"警告: 無法輪替 {log_file.name} - {e}")
+
     def _start_playit(self) -> bool:
         """啟動 PlayIt.gg 隧道"""
         try:
@@ -86,16 +118,29 @@ class TunnelManager:
             print(f"啟動 PlayIt 隧道...")
             print(f"執行檔: {playit_path}")
             
-            # 準備日誌檔案
+            # 準備日誌檔案（保留前幾次的紀錄，方便事後比對斷線時間點）
             log_file = self.paths.get_runtime_path() / "playit.log"
-            
-            # 啟動 PlayIt（後台模式）
+            self._rotate_log(log_file)
+
+            # 啟動 PlayIt
+            #
+            # 必須帶上 'start' 子指令。不給任何參數時 playit 會進入互動式 TUI
+            # （log 開頭會出現 "no command provided, doing auto run"），把整個
+            # 終端畫面的重繪往 stdout 灌，產生數百 MB 的 ANSI 逃脫序列且不含
+            # 時間戳，等於完全沒有可用的日誌。
+            # '--stdout' 讓它輸出正規的帶時間戳日誌，再由我們重導向到檔案。
+            command = [str(playit_path), "--stdout", "start"]
+
             with open(log_file, 'w', encoding='utf-8') as log:
+                log.write(f"===== PlayIt 啟動 {datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
+                log.write(f"指令: {' '.join(command)}\n\n")
+                log.flush()
+
                 self.process = subprocess.Popen(
-                    [str(playit_path)],
+                    command,
                     stdout=log,
                     stderr=subprocess.STDOUT,
-                    stdin=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
                 )
             
